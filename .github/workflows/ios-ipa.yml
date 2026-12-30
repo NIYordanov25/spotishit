@@ -1,0 +1,20 @@
+name: Build iOS IPA
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build unsigned device IPA
+        run: bash ios/build-ipa.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Spotishit-unsigned-ipa
+          path: ios/build/Spotishit-unsigned.ipa
+          if-no-files-found: error
