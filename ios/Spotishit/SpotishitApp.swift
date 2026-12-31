@@ -10,6 +10,7 @@ struct Track: Identifiable, Codable, Equatable {
     var artist: String = "Unknown artist"
     var favorite = false
     var stream: URL?
+    var archiveID: String?
 }
 
 @MainActor
@@ -74,7 +75,20 @@ final class PlayerStore: NSObject, ObservableObject, AVAudioPlayerDelegate {
         save()
         play(track.id, in: [track])
     }
+    private var endObserver: NSObjectProtocol?
+    fileprivate func playArchive(_ file: ArchiveAudio, from record: ArchiveRecord) {
+        let url = URL(string: "https://archive.org/download/")!.appendingPathComponent(record.identifier).appendingPathComponent(file.name)
+        if let saved = tracks.first(where: { $0.stream == url }) {
+            play(saved.id, in: [saved])
+            return
+        }
+        let track = Track(file: "", title: file.title ?? record.title, artist: record.creator ?? "Internet Archive", stream: url, archiveID: record.identifier)
+        tracks.append(track)
+        save()
+        play(track.id, in: [track])
+    }
     private func stopRadio() {
+        if let endObserver { NotificationCenter.default.removeObserver(endObserver); self.endObserver = nil }
         radioStatus = nil
         radio?.pause()
         radio = nil
@@ -217,6 +231,15 @@ final class PlayerStore: NSObject, ObservableObject, AVAudioPlayerDelegate {
                         self.stopRadio()
                     }
                 }
+                if track.archiveID != nil {
+                    endObserver = NotificationCenter.default.addObserver(forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main) { [weak self] _ in
+                        Task { @MainActor in
+                            guard let self, self.radio?.currentItem === item else { return }
+                            if self.repeatMode == 2 { self.start(id) }
+                            else { self.pause(); self.seek(0); self.step(1) }
+                        }
+                    }
+                }
                 live.play()
                 updateNowPlaying()
                 return
@@ -238,7 +261,12 @@ final class PlayerStore: NSObject, ObservableObject, AVAudioPlayerDelegate {
     }
     func pause() { pendingSong = nil; if selectedSong != nil { music.pause() }; radio?.pause(); player?.pause(); playing = false; updateNowPlaying() }
     func toggle() { if playing { pause() } else { resume() } }
-    func seek(_ time: Double) { player?.currentTime = min(max(0, time), duration); tick(); updateNowPlaying() }
+    func seek(_ time: Double) {
+        if current?.archiveID != nil {
+            radio?.seek(to: CMTime(seconds: min(max(0, time), duration), preferredTimescale: 600))
+            return
+        }
+        player?.currentTime = min(max(0, time), duration); tick(); updateNowPlaying() }
     func step(_ delta: Int) {
         guard let id = currentID, let index = queue.firstIndex(of: id) else { return }
         if delta < 0 && elapsed > 3 { seek(0); return }
@@ -246,7 +274,13 @@ final class PlayerStore: NSObject, ObservableObject, AVAudioPlayerDelegate {
         if queue.indices.contains(next) { start(queue[next]) }
         else if repeatMode == 1, let wrap = delta > 0 ? queue.first : queue.last { start(wrap) }
     }
-    private func tick() { if selectedSong != nil { playing = music.playbackState == .playing; return }; if let player { elapsed = player.currentTime } }
+    private func tick() { if selectedSong != nil { playing = music.playbackState == .playing; return }; if let radio, current?.archiveID != nil {
+            if let seconds = radio.currentItem?.duration.seconds, seconds.isFinite, seconds > 0 { duration = seconds }
+            let position = radio.currentTime().seconds
+            if position.isFinite { elapsed = max(0, position) }
+            return
+        }
+        if let player { elapsed = player.currentTime } }
     private func updateNowPlaying() {
         guard let track = current else { return }
         MPNowPlayingInfoCenter.default().nowPlayingInfo = [MPMediaItemPropertyTitle: track.title, MPMediaItemPropertyArtist: track.artist, MPMediaItemPropertyPlaybackDuration: duration, MPNowPlayingInfoPropertyElapsedPlaybackTime: elapsed, MPNowPlayingInfoPropertyPlaybackRate: playing ? 1.0 : 0.0]
@@ -285,7 +319,7 @@ struct MainView: View {
     var body: some View {
         TabView {
             HomeScreen(store: store, importing: $importing).tabItem { Label("Home", systemImage: "house.fill") }
-            MusicSearch().tabItem { Label("Search", systemImage: "magnifyingglass") }
+            FreeSearch().tabItem { Label("Search", systemImage: "magnifyingglass") }
             NavigationStack {
                 List {
                     if filtered.isEmpty { Text("Import audio files to start your library.").foregroundStyle(.secondary) }
@@ -383,7 +417,7 @@ struct NowPlayingView: View {
                 Spacer()
                 if let id = store.currentID { Button { store.toggleFavorite(id) } label: { Image(systemName: store.current?.favorite == true ? "heart.fill" : "heart") } }
             }
-            if store.current?.stream != nil {
+            if store.current?.stream != nil && store.current?.archiveID == nil {
                 Label("Live radio", systemImage: "radio")
             } else {
             Slider(value: Binding(get: { editing ? scrub : min(store.elapsed, max(store.duration, 0.01)) }, set: { scrub = $0 }), in: 0...max(store.duration, 0.01), onEditingChanged: { active in
@@ -458,7 +492,7 @@ struct RadioView: View {
     var body: some View {
         NavigationStack {
             List {
-                let saved = store.tracks.filter { $0.stream != nil }
+                let saved = store.tracks.filter { $0.stream != nil && $0.archiveID == nil }
                 if !saved.isEmpty {
                     Section("Saved stations") {
                         ForEach(saved) { track in
@@ -834,6 +868,114 @@ private struct MusicSearch: View {
                     try Task.checkCancellation()
                     results = response.results
                     message = results.isEmpty ? "No songs found." : "Tap to play · Apple Music subscription required"
+                } catch { if !Task.isCancelled { message = error.localizedDescription } }
+            }
+        }
+    }
+}
+private struct ArchiveAudio: Decodable, Identifiable {
+    let name: String
+    let title: String?
+    var id: String { name }
+}
+
+private struct ArchiveRecord: Decodable, Identifiable {
+    let identifier: String
+    let title: String
+    let creator: String?
+    var id: String { identifier }
+    enum CodingKeys: String, CodingKey { case identifier, title, creator }
+    init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        identifier = try fields.decode(String.self, forKey: .identifier)
+        title = (try? fields.decode(String.self, forKey: .title)) ?? identifier
+        creator = (try? fields.decode(String.self, forKey: .creator)) ??
+            (try? fields.decode([String].self, forKey: .creator))?.joined(separator: ", ")
+    }
+}
+
+private struct ArchiveTracks: View {
+    @EnvironmentObject private var store: PlayerStore
+    let record: ArchiveRecord
+    struct Metadata: Decodable {
+        struct Rights: Decodable { let licenseurl: String? }
+        let metadata: Rights
+        let files: [ArchiveAudio]
+    }
+    @State private var songs: [ArchiveAudio] = []
+    @State private var status = "Loading tracks…"
+    var body: some View {
+        List {
+            if !status.isEmpty { Text(status) }
+            ForEach(songs) { file in
+                Button { store.playArchive(file, from: record) } label: {
+                    Label(file.title ?? file.name, systemImage: "play.circle.fill")
+                }
+            }
+            if let url = URL(string: "https://archive.org/details/")?.appendingPathComponent(record.identifier) {
+                Link("Internet Archive · Source and rights", destination: url)
+            }
+        }
+        .navigationTitle(record.title)
+        .navigationBarTitleDisplayMode(.inline)
+        .task {
+            do {
+                let info: Metadata = try await Catalog.fetch("https://archive.org/metadata/" + record.identifier, parameters: [:])
+                guard let license = info.metadata.licenseurl,
+                      ["https://creativecommons.org/publicdomain/zero/1.0/", "http://creativecommons.org/publicdomain/zero/1.0/"].contains(license) else {
+                    status = "This item has no verified CC0 label."
+                    return
+                }
+                songs = info.files.filter { file in
+                    file.name.lowercased().hasSuffix(".mp3") && !file.name.contains("/") && !file.name.lowercased().contains("_sample.")
+                }
+                status = songs.isEmpty ? "No MP3 tracks available." : ""
+            } catch { status = error.localizedDescription }
+        }
+    }
+}
+
+private struct FreeSearch: View {
+    struct Response: Decodable {
+        struct Page: Decodable { let docs: [ArchiveRecord] }
+        let response: Page
+    }
+    @State private var query = ""
+    @State private var term = ""
+    @State private var records: [ArchiveRecord] = []
+    @State private var message = ""
+    var body: some View {
+        NavigationStack {
+            List {
+                Section("Internet Archive · CC0") {
+                    if !message.isEmpty { Text(message).foregroundStyle(.secondary) }
+                    ForEach(records) { record in
+                        NavigationLink { ArchiveTracks(record: record) } label: {
+                            VStack(alignment: .leading) {
+                                Text(record.title).font(.headline)
+                                if let artist = record.creator { Text(artist).font(.caption).foregroundStyle(.secondary) }
+                            }
+                        }
+                    }
+                }
+                NavigationLink("Apple Music · Subscription") { MusicSearch() }
+            }
+            .navigationTitle("Search")
+            .searchable(text: $query, prompt: "Song, artist or genre")
+            .onSubmit(of: .search) { term = query }
+            .onChange(of: query) { value in if value.isEmpty { term = "" } }
+            .task(id: term) {
+                records = []
+                let words = term.split { !$0.isLetter && !$0.isNumber }.prefix(10).map { "\"" + String($0) + "\"" }.joined(separator: " AND ")
+                let filter = words.isEmpty ? "subject:music" : "(title:(\(words)) OR creator:(\(words)) OR subject:(\(words)))"
+                message = "Searching…"
+                do {
+                    let request = "mediatype:audio AND (format:\"VBR MP3\" OR format:\"MP3\") AND (licenseurl:\"https://creativecommons.org/publicdomain/zero/1.0/\" OR licenseurl:\"http://creativecommons.org/publicdomain/zero/1.0/\") AND " + filter
+                    let result: Response = try await Catalog.fetch("https://archive.org/advancedsearch.php",
+                        parameters: ["q": request, "fl[]": "identifier,title,creator", "rows": "40", "output": "json"])
+                    try Task.checkCancellation()
+                    records = result.response.docs
+                    message = records.isEmpty ? "No CC0 matches. Try a different artist or genre." : "Choose a release, then tap a track to play."
                 } catch { if !Task.isCancelled { message = error.localizedDescription } }
             }
         }
