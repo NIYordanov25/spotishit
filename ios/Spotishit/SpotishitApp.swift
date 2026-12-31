@@ -9,6 +9,7 @@ struct Track: Identifiable, Codable, Equatable {
     var title: String
     var artist: String = "Unknown artist"
     var favorite = false
+    var stream: URL?
 }
 
 @MainActor
@@ -20,6 +21,25 @@ final class PlayerStore: NSObject, ObservableObject, AVAudioPlayerDelegate {
     @Published private(set) var duration: Double = 0
     @Published var errorMessage: String?
     private var player: AVAudioPlayer?
+    private var radio: AVPlayer?
+    private var radioStatus: NSKeyValueObservation?
+
+    func tune(_ station: Station) {
+        guard let url = URL(string: station.url_resolved), url.scheme == "https" else { return }
+        if let existing = tracks.first(where: { $0.stream == url }) {
+            play(existing.id, in: [existing])
+            return
+        }
+        let track = Track(file: "", title: station.name, artist: station.country, stream: url)
+        tracks.append(track)
+        save()
+        play(track.id, in: [track])
+    }
+    private func stopRadio() {
+        radioStatus = nil
+        radio?.pause()
+        radio = nil
+    }
     private var timer: Timer?
     private var queue: [UUID] = []
     private let folder = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("Music", isDirectory: true)
@@ -99,8 +119,8 @@ final class PlayerStore: NSObject, ObservableObject, AVAudioPlayerDelegate {
     func remove(_ ids: [UUID]) {
         for id in ids {
             guard let track = tracks.first(where: { $0.id == id }) else { continue }
-            if currentID == id { player?.stop(); player = nil; currentID = nil; playing = false; elapsed = 0; duration = 0; MPNowPlayingInfoCenter.default().nowPlayingInfo = nil }
-            try? FileManager.default.removeItem(at: folder.appendingPathComponent(track.file))
+            if currentID == id { stopRadio(); player?.stop(); player = nil; currentID = nil; playing = false; elapsed = 0; duration = 0; MPNowPlayingInfoCenter.default().nowPlayingInfo = nil }
+            if track.stream == nil { try? FileManager.default.removeItem(at: folder.appendingPathComponent(track.file)) }
             tracks.removeAll { $0.id == id }; queue.removeAll { $0 == id }
         }
         save()
@@ -112,19 +132,46 @@ final class PlayerStore: NSObject, ObservableObject, AVAudioPlayerDelegate {
     private func start(_ id: UUID) {
         guard let track = tracks.first(where: { $0.id == id }) else { return }
         do {
+            if let url = track.stream {
+                try AVAudioSession.sharedInstance().setActive(true)
+                stopRadio()
+                player?.stop()
+                player = nil
+                let item = AVPlayerItem(url: url)
+                let live = AVPlayer(playerItem: item)
+                radio = live
+                currentID = id
+                duration = 0
+                elapsed = 0
+                playing = true
+                radioStatus = item.observe(\.status, options: [.initial, .new]) { [weak self] item, _ in
+                    guard item.status == .failed else { return }
+                    Task { @MainActor in
+                        guard let self, self.radio?.currentItem === item else { return }
+                        self.pause()
+                        self.errorMessage = item.error?.localizedDescription ?? "Station unavailable"
+                        self.stopRadio()
+                    }
+                }
+                live.play()
+                updateNowPlaying()
+                return
+            }
             let next = try AVAudioPlayer(contentsOf: folder.appendingPathComponent(track.file))
             next.delegate = self; next.prepareToPlay()
             try AVAudioSession.sharedInstance().setActive(true)
             guard next.play() else { throw NSError(domain: "Spotishit", code: 1, userInfo: [NSLocalizedDescriptionKey: "Unable to play this audio format."]) }
-            player?.stop(); player = next; currentID = id; duration = next.duration; elapsed = 0; playing = true; updateNowPlaying()
+            stopRadio(); player?.stop(); player = next; currentID = id; duration = next.duration; elapsed = 0; playing = true; updateNowPlaying()
         } catch { errorMessage = error.localizedDescription }
     }
     func resume() {
+        if let radio { radio.play(); playing = true; updateNowPlaying(); return }
+        if let track = current, track.stream != nil { start(track.id); return }
         guard let player else { if let first = tracks.first { play(first.id, in: tracks) }; return }
         do { try AVAudioSession.sharedInstance().setActive(true); playing = player.play(); updateNowPlaying() }
         catch { errorMessage = error.localizedDescription }
     }
-    func pause() { player?.pause(); playing = false; updateNowPlaying() }
+    func pause() { radio?.pause(); player?.pause(); playing = false; updateNowPlaying() }
     func toggle() { if playing { pause() } else { resume() } }
     func seek(_ time: Double) { player?.currentTime = min(max(0, time), duration); tick(); updateNowPlaying() }
     func step(_ delta: Int) {
@@ -169,6 +216,7 @@ struct MainView: View {
     private var filtered: [Track] { store.tracks.filter { query.isEmpty || "\($0.title) \($0.artist)".localizedCaseInsensitiveContains(query) } }
     var body: some View {
         TabView {
+            RadioView(store: store).tabItem { Label("Radio", systemImage: "radio") }
             NavigationStack {
                 List {
                     if filtered.isEmpty { Text("Import audio files to start your library.").foregroundStyle(.secondary) }
@@ -233,6 +281,7 @@ struct TrackRow: View {
 struct NowPlayingView: View {
     @EnvironmentObject private var store: PlayerStore
     @Environment(\.dismiss) private var dismiss
+    @State private var lyrics = false
     @State private var scrub: Double = 0
     @State private var editing = false
     private func time(_ seconds: Double) -> String { let n = Int(max(0, seconds)); return String(format: "%d:%02d", n / 60, n % 60) }
@@ -246,10 +295,18 @@ struct NowPlayingView: View {
                 Spacer()
                 if let id = store.currentID { Button { store.toggleFavorite(id) } label: { Image(systemName: store.current?.favorite == true ? "heart.fill" : "heart") } }
             }
+            if store.current?.stream != nil {
+                Label("Live radio", systemImage: "radio")
+            } else {
             Slider(value: Binding(get: { editing ? scrub : min(store.elapsed, max(store.duration, 0.01)) }, set: { scrub = $0 }), in: 0...max(store.duration, 0.01), onEditingChanged: { active in
                 if active { scrub = store.elapsed }; editing = active; if !active { store.seek(scrub) }
             })
             HStack { Text(time(editing ? scrub : store.elapsed)); Spacer(); Text(time(store.duration)) }.font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+            Button("Lyrics") { lyrics = true }
+                .sheet(isPresented: $lyrics) {
+                    if let track = store.current { LyricsView(track: track) }
+                }
+            }
             HStack(spacing: 48) {
                 Button { store.step(-1) } label: { Image(systemName: "backward.end.fill") }
                 Button { store.toggle() } label: { Image(systemName: store.playing ? "pause.circle.fill" : "play.circle.fill").font(.system(size: 62)) }
@@ -257,5 +314,119 @@ struct NowPlayingView: View {
             }.font(.title)
             Spacer(minLength: 0)
         }.padding(24).tint(.green)
+    }
+}
+
+struct Station: Decodable, Identifiable {
+    let stationuuid: String
+    let name: String
+    let country: String
+    let url_resolved: String
+    var id: String { stationuuid }
+}
+
+enum Catalog {
+    static func fetch<T: Decodable>(_ path: String, parameters: [String: String]) async throws -> T {
+        guard var parts = URLComponents(string: path) else { throw URLError(.badURL) }
+        parts.queryItems = parameters.map { URLQueryItem(name: $0.key, value: $0.value) }
+        guard let url = parts.url else { throw URLError(.badURL) }
+        var request = URLRequest(url: url, timeoutInterval: 20)
+        request.setValue("Spotishit-iOS/1.0 (https://github.com/NIYordanov25/spotishit)", forHTTPHeaderField: "User-Agent")
+        let (data, response) = try await URLSession.shared.data(for: request)
+        guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
+        guard http.statusCode == 200 else {
+            throw URLError(http.statusCode == 404 ? .resourceUnavailable : .badServerResponse)
+        }
+        return try JSONDecoder().decode(T.self, from: data)
+    }
+}
+
+struct RadioView: View {
+    @ObservedObject var store: PlayerStore
+    @State private var query = ""
+    @State private var term = ""
+    @State private var stations: [Station] = []
+    @State private var message = ""
+    @State private var loading = false
+    @State private var requestID = UUID()
+
+    var body: some View {
+        NavigationStack {
+            List {
+                let saved = store.tracks.filter { $0.stream != nil }
+                if !saved.isEmpty {
+                    Section("Saved stations") {
+                        ForEach(saved) { track in
+                            TrackRow(track: track) { store.play(track.id, in: saved) }
+                        }
+                    }
+                }
+                Section(term.isEmpty ? "Popular stations" : term) {
+                    if loading { ProgressView() }
+                    if !message.isEmpty {
+                        Text(message)
+                        Button("Retry") { requestID = UUID() }
+                    }
+                    ForEach(stations) { station in
+                        Button { store.tune(station) } label: {
+                            VStack(alignment: .leading) {
+                                Text(station.name).font(.headline)
+                                Text(station.country).font(.caption).foregroundStyle(.secondary)
+                            }
+                        }.buttonStyle(.plain)
+                    }
+                }
+            }
+            .navigationTitle("Radio")
+            .searchable(text: $query, prompt: "Station name")
+            .onSubmit(of: .search) {
+                term = query.trimmingCharacters(in: .whitespacesAndNewlines)
+                requestID = UUID()
+            }
+            .onChange(of: query) { value in
+                if value.isEmpty { term = ""; requestID = UUID() }
+            }
+            .task(id: requestID) {
+                loading = true
+                stations = []
+                message = ""
+                defer { if !Task.isCancelled { loading = false } }
+                do {
+                    let result: [Station] = try await Catalog.fetch(
+                        "https://de1.api.radio-browser.info/json/stations/search",
+                        parameters: ["name": term, "limit": "100", "hidebroken": "true", "order": "votes", "reverse": "true"])
+                    try Task.checkCancellation()
+                    stations = result.filter { $0.url_resolved.hasPrefix("https://") }
+                    if stations.isEmpty { message = "No HTTPS stations found." }
+                } catch {
+                    if !Task.isCancelled { message = error.localizedDescription }
+                }
+            }
+        }
+    }
+}
+
+struct LyricsView: View {
+    struct Result: Decodable { let plainLyrics: String? }
+    let track: Track
+    @State private var content = "Looking up lyrics…"
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                Text(content).frame(maxWidth: .infinity, alignment: .leading).padding()
+            }
+            .navigationTitle(track.title)
+            .navigationBarTitleDisplayMode(.inline)
+            .task(id: track.id) {
+                do {
+                    let result: Result = try await Catalog.fetch("https://lrclib.net/api/get",
+                        parameters: ["track_name": track.title, "artist_name": track.artist])
+                    try Task.checkCancellation()
+                    content = result.plainLyrics ?? "No lyrics available."
+                } catch {
+                    if !Task.isCancelled { content = error.localizedDescription }
+                }
+            }
+        }
     }
 }
