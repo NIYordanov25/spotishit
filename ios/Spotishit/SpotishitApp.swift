@@ -21,6 +21,45 @@ final class PlayerStore: NSObject, ObservableObject, AVAudioPlayerDelegate {
     @Published private(set) var duration: Double = 0
     @Published var errorMessage: String?
     private var player: AVAudioPlayer?
+    private let music = MPMusicPlayerController.applicationMusicPlayer
+    @Published fileprivate var selectedSong: SongHit?
+    private var pendingSong: Int?
+
+    fileprivate func playSong(_ hit: SongHit) async {
+        pendingSong = hit.trackId
+        let status = await withCheckedContinuation { continuation in
+            MPMediaLibrary.requestAuthorization { continuation.resume(returning: $0) }
+        }
+        guard pendingSong == hit.trackId else { return }
+        guard status == .authorized else {
+            pendingSong = nil
+            errorMessage = "Allow Media & Apple Music access in iPhone Settings to play catalog songs."
+            return
+        }
+        pause()
+        pendingSong = hit.trackId
+        stopRadio()
+        player = nil
+        currentID = nil
+        queue = []
+        selectedSong = hit
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+        music.stop()
+        music.setQueue(with: [String(hit.trackId)])
+        music.prepareToPlay { [weak self] error in
+            Task { @MainActor in
+                guard let self, self.pendingSong == hit.trackId else { return }
+                self.pendingSong = nil
+                if let error {
+                    self.errorMessage = "Apple Music requires an active subscription and an available track. " + error.localizedDescription
+                    self.selectedSong = nil
+                    return
+                }
+                self.music.play()
+                self.playing = true
+            }
+        }
+    }
     private var radio: AVPlayer?
     private var radioStatus: NSKeyValueObservation?
 
@@ -153,6 +192,8 @@ final class PlayerStore: NSObject, ObservableObject, AVAudioPlayerDelegate {
         start(id)
     }
     private func start(_ id: UUID) {
+        pendingSong = nil
+        if selectedSong != nil { music.stop(); selectedSong = nil; playing = false }
         guard let track = tracks.first(where: { $0.id == id }) else { return }
         do {
             if let url = track.stream {
@@ -188,13 +229,14 @@ final class PlayerStore: NSObject, ObservableObject, AVAudioPlayerDelegate {
         } catch { errorMessage = error.localizedDescription }
     }
     func resume() {
+        if selectedSong != nil { music.play(); return }
         if let radio { radio.play(); playing = true; updateNowPlaying(); return }
         if let track = current, track.stream != nil { start(track.id); return }
         guard let player else { if let first = tracks.first { play(first.id, in: tracks) }; return }
         do { try AVAudioSession.sharedInstance().setActive(true); playing = player.play(); updateNowPlaying() }
         catch { errorMessage = error.localizedDescription }
     }
-    func pause() { radio?.pause(); player?.pause(); playing = false; updateNowPlaying() }
+    func pause() { pendingSong = nil; if selectedSong != nil { music.pause() }; radio?.pause(); player?.pause(); playing = false; updateNowPlaying() }
     func toggle() { if playing { pause() } else { resume() } }
     func seek(_ time: Double) { player?.currentTime = min(max(0, time), duration); tick(); updateNowPlaying() }
     func step(_ delta: Int) {
@@ -204,7 +246,7 @@ final class PlayerStore: NSObject, ObservableObject, AVAudioPlayerDelegate {
         if queue.indices.contains(next) { start(queue[next]) }
         else if repeatMode == 1, let wrap = delta > 0 ? queue.first : queue.last { start(wrap) }
     }
-    private func tick() { if let player { elapsed = player.currentTime } }
+    private func tick() { if selectedSong != nil { playing = music.playbackState == .playing; return }; if let player { elapsed = player.currentTime } }
     private func updateNowPlaying() {
         guard let track = current else { return }
         MPNowPlayingInfoCenter.default().nowPlayingInfo = [MPMediaItemPropertyTitle: track.title, MPMediaItemPropertyArtist: track.artist, MPMediaItemPropertyPlaybackDuration: duration, MPNowPlayingInfoPropertyElapsedPlaybackTime: elapsed, MPNowPlayingInfoPropertyPlaybackRate: playing ? 1.0 : 0.0]
@@ -278,7 +320,16 @@ struct MainView: View {
         .preferredColorScheme(.dark)
         .tint(Color(red: 0.12, green: 0.84, blue: 0.38))
         .safeAreaInset(edge: .bottom) {
-            if let track = store.current {
+            if let song = store.selectedSong {
+                HStack {
+                    VStack(alignment: .leading) {
+                        Text(song.trackName).font(.headline).lineLimit(1)
+                        Text(song.artistName).font(.caption).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button { store.toggle() } label: { Image(systemName: store.playing ? "pause.fill" : "play.fill") }
+                }.padding().background(.regularMaterial)
+            } else if let track = store.current {
                 HStack {
                     Button { showingPlayer = true } label: {
                         VStack(alignment: .leading) { Text(track.title).font(.headline); Text(track.artist).font(.caption).foregroundStyle(.secondary) }
@@ -743,34 +794,18 @@ private struct SongHit: Decodable, Identifiable {
 }
 
 private struct MusicSearch: View {
+    @EnvironmentObject private var store: PlayerStore
     struct Response: Decodable { let results: [SongHit] }
     @State private var query = ""
     @State private var results: [SongHit] = []
-    @State private var message = "Search for a song or artist to open it in a music service."
+    @State private var message = "Search Apple Music for a song or artist."
     @State private var request = UUID()
-    private let services = [
-        ("YouTube Music", "https://music.youtube.com/search?q="),
-        ("TIDAL", "https://listen.tidal.com/search/"),
-        ("Qobuz", "https://play.qobuz.com/search/"),
-        ("Amazon Music", "https://music.amazon.com/search/"),
-        ("JioSaavn", "https://www.jiosaavn.com/search/"),
-        ("Spotify", "https://open.spotify.com/search/")
-    ]
     var body: some View {
         NavigationStack {
             List {
                 if !message.isEmpty { Text(message).foregroundStyle(.secondary) }
                 ForEach(results) { hit in
-                    Menu {
-                        if let url = hit.trackViewUrl { Link("Open in Apple Music", destination: url) }
-                        ForEach(services.indices, id: \.self) { index in
-                            let provider = services[index]
-                            if let term = "\(hit.artistName) \(hit.trackName)".addingPercentEncoding(withAllowedCharacters: .alphanumerics),
-                               let url = URL(string: provider.1 + term) {
-                                Link("Search " + provider.0, destination: url)
-                            }
-                        }
-                    } label: {
+                    Button { Task { await store.playSong(hit) } } label: {
                         HStack {
                             AsyncImage(url: hit.artworkUrl100) { image in image.resizable() } placeholder: { Color.gray.opacity(0.25) }
                                 .frame(width: 48, height: 48).clipShape(RoundedRectangle(cornerRadius: 6))
@@ -779,7 +814,7 @@ private struct MusicSearch: View {
                                 Text(hit.artistName).font(.caption).foregroundStyle(.secondary)
                             }
                             Spacer()
-                            Image(systemName: "ellipsis")
+                            Image(systemName: "play.fill")
                         }
                     }.buttonStyle(.plain)
                 }
@@ -791,14 +826,14 @@ private struct MusicSearch: View {
             .task(id: request) {
                 let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
                 results = []
-                guard !term.isEmpty else { message = "Find songs and open them in a music service."; return }
+                guard !term.isEmpty else { message = "Search Apple Music for a song or artist."; return }
                 message = "Searching…"
                 do {
                     let response: Response = try await Catalog.fetch("https://itunes.apple.com/search",
                         parameters: ["term": term, "entity": "song", "limit": "40", "country": Locale.current.region?.identifier ?? "US"])
                     try Task.checkCancellation()
                     results = response.results
-                    message = results.isEmpty ? "No songs found." : "Choose a song to open a service"
+                    message = results.isEmpty ? "No songs found." : "Tap to play · Apple Music subscription required"
                 } catch { if !Task.isCancelled { message = error.localizedDescription } }
             }
         }
