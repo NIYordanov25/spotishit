@@ -41,7 +41,23 @@ final class PlayerStore: NSObject, ObservableObject, AVAudioPlayerDelegate {
         radio = nil
     }
     private var timer: Timer?
-    private var queue: [UUID] = []
+    @Published private(set) var queue: [UUID] = []
+    @Published var repeatMode = 0
+    @Published var lists: [String: [UUID]] = (try? JSONDecoder().decode([String: [UUID]].self, from: UserDefaults.standard.data(forKey: "playlists") ?? Data())) ?? [:] {
+        didSet { UserDefaults.standard.set(try? JSONEncoder().encode(lists), forKey: "playlists") }
+    }
+    func enqueue(_ id: UUID) {
+        if currentID == nil { play(id, in: tracks); return }
+        guard !queue.contains(id) else { return }
+        queue.append(id)
+    }
+    func shuffleQueue() {
+        guard let id = currentID else { return }
+        queue = [id] + queue.filter { $0 != id }.shuffled()
+    }
+    func cover(_ track: Track) -> URL {
+        folder.appendingPathComponent(track.id.uuidString + ".cover")
+    }
     private let folder = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("Music", isDirectory: true)
     private var database: URL { folder.appendingPathComponent("library.json") }
     var current: Track? { tracks.first { $0.id == currentID } }
@@ -102,6 +118,11 @@ final class PlayerStore: NSObject, ObservableObject, AVAudioPlayerDelegate {
                 let metadata = try? await AVURLAsset(url: destination).load(.commonMetadata)
                 if let metadata {
                     for item in metadata {
+                        if item.commonKey == .commonKeyArtwork, let bytes = try? await item.load(.dataValue),
+                           let image = UIImage(data: bytes), let thumbnail = await image.byPreparingThumbnail(ofSize: CGSize(width: 720, height: 720)) {
+                            try? thumbnail.jpegData(compressionQuality: 0.85)?.write(to: cover(track))
+                            continue
+                        }
                         guard let value = try? await item.load(.stringValue), !value.isEmpty else { continue }
                         if item.commonKey == .commonKeyTitle { track.title = value }
                         if item.commonKey == .commonKeyArtist { track.artist = value }
@@ -121,6 +142,8 @@ final class PlayerStore: NSObject, ObservableObject, AVAudioPlayerDelegate {
             guard let track = tracks.first(where: { $0.id == id }) else { continue }
             if currentID == id { stopRadio(); player?.stop(); player = nil; currentID = nil; playing = false; elapsed = 0; duration = 0; MPNowPlayingInfoCenter.default().nowPlayingInfo = nil }
             if track.stream == nil { try? FileManager.default.removeItem(at: folder.appendingPathComponent(track.file)) }
+            try? FileManager.default.removeItem(at: cover(track))
+            for key in Array(lists.keys) { lists[key]?.removeAll { $0 == id } }
             tracks.removeAll { $0.id == id }; queue.removeAll { $0 == id }
         }
         save()
@@ -179,6 +202,7 @@ final class PlayerStore: NSObject, ObservableObject, AVAudioPlayerDelegate {
         if delta < 0 && elapsed > 3 { seek(0); return }
         let next = index + delta
         if queue.indices.contains(next) { start(queue[next]) }
+        else if repeatMode == 1, let wrap = delta > 0 ? queue.first : queue.last { start(wrap) }
     }
     private func tick() { if let player { elapsed = player.currentTime } }
     private func updateNowPlaying() {
@@ -188,9 +212,11 @@ final class PlayerStore: NSObject, ObservableObject, AVAudioPlayerDelegate {
     nonisolated func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
         Task { @MainActor [weak self] in
             guard let self, self.player === player else { return }
+            if flag, self.repeatMode == 2, let id = self.currentID { self.start(id); return }
             if flag, let id = self.currentID, let index = self.queue.firstIndex(of: id), self.queue.indices.contains(index + 1) {
                 self.start(self.queue[index + 1])
-            } else { self.playing = false; self.elapsed = self.duration; self.updateNowPlaying() }
+            } else if flag, self.repeatMode == 1, let first = self.queue.first { self.start(first) }
+            else { self.playing = false; self.elapsed = self.duration; self.updateNowPlaying() }
         }
     }
 }
@@ -216,14 +242,21 @@ struct MainView: View {
     private var filtered: [Track] { store.tracks.filter { query.isEmpty || "\($0.title) \($0.artist)".localizedCaseInsensitiveContains(query) } }
     var body: some View {
         TabView {
-            ServerLibrary(store: store).tabItem { Label("Server", systemImage: "externaldrive.connected.to.line.below") }
-            RadioView(store: store).tabItem { Label("Radio", systemImage: "radio") }
+            HomeScreen(store: store, importing: $importing).tabItem { Label("Home", systemImage: "house.fill") }
+            MusicSearch().tabItem { Label("Search", systemImage: "magnifyingglass") }
             NavigationStack {
                 List {
                     if filtered.isEmpty { Text("Import audio files to start your library.").foregroundStyle(.secondary) }
                     ForEach(filtered) { track in
                         TrackRow(track: track) { store.play(track.id, in: filtered); showingPlayer = true }
-                            .contextMenu { Button(track.favorite ? "Remove favorite" : "Add favorite") { store.toggleFavorite(track.id) }
+                            .contextMenu {
+                                Button("Add to queue") { store.enqueue(track.id) }
+                                Menu("Add to playlist") {
+                                    ForEach(store.lists.keys.sorted(), id: \.self) { name in
+                                        Button(name) { if store.lists[name]?.contains(track.id) == false { store.lists[name]?.append(track.id) } }
+                                    }
+                                }
+                                Button(track.favorite ? "Remove favorite" : "Add favorite") { store.toggleFavorite(track.id) }
                                 Button("Delete from library", role: .destructive) { store.remove([track.id]) } }
                     }
                 }
@@ -242,7 +275,8 @@ struct MainView: View {
                 }.navigationTitle("Liked Songs")
             }.tabItem { Label("Liked", systemImage: "heart") }
         }
-        .tint(.green)
+        .preferredColorScheme(.dark)
+        .tint(Color(red: 0.12, green: 0.84, blue: 0.38))
         .safeAreaInset(edge: .bottom) {
             if let track = store.current {
                 HStack {
@@ -270,7 +304,7 @@ struct TrackRow: View {
     var body: some View {
         Button(action: action) {
             HStack {
-                Image(systemName: "music.note").frame(width: 44, height: 44).background(.quaternary, in: RoundedRectangle(cornerRadius: 8))
+                CoverArt(track: track).frame(width: 48, height: 48).clipShape(RoundedRectangle(cornerRadius: 7))
                 VStack(alignment: .leading) { Text(track.title).foregroundStyle(.primary); Text(track.artist).font(.caption).foregroundStyle(.secondary) }
                 Spacer()
                 if track.favorite { Image(systemName: "heart.fill").foregroundStyle(.green) }
@@ -282,6 +316,7 @@ struct TrackRow: View {
 struct NowPlayingView: View {
     @EnvironmentObject private var store: PlayerStore
     @Environment(\.dismiss) private var dismiss
+    @State private var showingQueue = false
     @State private var lyrics = false
     @State private var scrub: Double = 0
     @State private var editing = false
@@ -289,8 +324,9 @@ struct NowPlayingView: View {
     var body: some View {
         VStack(spacing: 24) {
             HStack { Spacer(); Button("Done") { dismiss() } }.padding(.top)
-            Image(systemName: "music.note").font(.system(size: 90)).frame(maxWidth: .infinity).aspectRatio(1, contentMode: .fit)
-                .background(.green.opacity(0.18), in: RoundedRectangle(cornerRadius: 24))
+            if let track = store.current {
+                CoverArt(track: track).aspectRatio(1, contentMode: .fit).clipShape(RoundedRectangle(cornerRadius: 16))
+            }
             HStack {
                 VStack(alignment: .leading) { Text(store.current?.title ?? "Nothing playing").font(.title.bold()); Text(store.current?.artist ?? "").foregroundStyle(.secondary) }
                 Spacer()
@@ -308,11 +344,28 @@ struct NowPlayingView: View {
                     if let track = store.current { LyricsView(track: track) }
                 }
             }
-            HStack(spacing: 48) {
+            HStack(spacing: 26) {
+                Button { store.shuffleQueue() } label: { Image(systemName: "shuffle") }.accessibilityLabel("Shuffle queue")
                 Button { store.step(-1) } label: { Image(systemName: "backward.end.fill") }
                 Button { store.toggle() } label: { Image(systemName: store.playing ? "pause.circle.fill" : "play.circle.fill").font(.system(size: 62)) }
                 Button { store.step(1) } label: { Image(systemName: "forward.end.fill") }
-            }.font(.title)
+                Button { store.repeatMode = (store.repeatMode + 1) % 3 } label: {
+                    Image(systemName: store.repeatMode == 2 ? "repeat.1" : "repeat").foregroundStyle(store.repeatMode == 0 ? Color.secondary : Color.green)
+                }.accessibilityLabel("Repeat mode")
+            }.font(.title2)
+            Button("Play queue") { showingQueue = true }.sheet(isPresented: $showingQueue) {
+                NavigationStack {
+                    List {
+                        ForEach(store.queue, id: \.self) { id in
+                            if let track = store.tracks.first(where: { $0.id == id }) {
+                                Button { store.play(id, in: store.queue.compactMap { key in store.tracks.first { $0.id == key } }) } label: {
+                                    Label(track.title, systemImage: id == store.currentID ? "speaker.wave.2.fill" : "music.note")
+                                }
+                            }
+                        }
+                    }.navigationTitle("Play queue")
+                }
+            }
             Spacer(minLength: 0)
         }.padding(24).tint(.green)
     }
@@ -599,6 +652,155 @@ private struct ServerLibrary: View {
                     message = "Saved to Library"
                 }
             } catch { message = error.localizedDescription }
+        }
+    }
+}
+private struct CoverArt: View {
+    let track: Track
+    @EnvironmentObject private var store: PlayerStore
+    @State private var image: UIImage?
+    var body: some View {
+        ZStack {
+            LinearGradient(colors: [Color.teal.opacity(0.7), Color.indigo.opacity(0.45)], startPoint: .topLeading, endPoint: .bottomTrailing)
+            if let image { Image(uiImage: image).resizable().scaledToFill() }
+            else { Image(systemName: track.stream == nil ? "music.note" : "radio").font(.title) }
+        }.clipped().task(id: track.id) {
+            image = nil
+            let url = store.cover(track)
+            let data = await Task.detached { try? Data(contentsOf: url) }.value
+            if !Task.isCancelled { image = data.flatMap { UIImage(data: $0) } }
+        }
+    }
+}
+
+private struct HomeScreen: View {
+    @ObservedObject var store: PlayerStore
+    @Binding var importing: Bool
+    @State private var name = ""
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    NavigationLink { RadioView(store: store) } label: { Label("Live radio", systemImage: "radio") }
+                    NavigationLink { ServerLibrary(store: store) } label: { Label("Home Server · WebDAV", systemImage: "externaldrive") }
+                    Button { importing = true } label: { Label("Import audio", systemImage: "plus.circle") }
+                }
+                Section("Playlists") {
+                    HStack {
+                        TextField("New playlist", text: $name)
+                        Button("Create") {
+                            let key = name.trimmingCharacters(in: .whitespacesAndNewlines)
+                            guard !key.isEmpty, store.lists[key] == nil else { return }
+                            store.lists[key] = []
+                            name = ""
+                        }.disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+                    ForEach(store.lists.keys.sorted(), id: \.self) { key in
+                        NavigationLink(key) { PlaylistScreen(store: store, name: key) }
+                            .swipeActions { Button("Delete", role: .destructive) { store.lists.removeValue(forKey: key) } }
+                    }
+                }
+                Section("Recently added") {
+                    ForEach(Array(store.tracks.suffix(10).reversed())) { track in
+                        TrackRow(track: track) { store.play(track.id, in: Array(store.tracks.reversed())) }
+                    }
+                }
+            }.navigationTitle("Home")
+        }
+    }
+}
+
+private struct PlaylistScreen: View {
+    @ObservedObject var store: PlayerStore
+    let name: String
+    private var songs: [Track] {
+        (store.lists[name] ?? []).compactMap { id in store.tracks.first { $0.id == id } }
+    }
+    var body: some View {
+        List {
+            if songs.isEmpty { Text("Hold a song in Library and choose Add to playlist.") }
+            else {
+                Button("Shuffle play") {
+                    let order = songs.shuffled()
+                    if let first = order.first { store.play(first.id, in: order) }
+                }
+            }
+            ForEach(songs) { track in
+                TrackRow(track: track) { store.play(track.id, in: songs) }
+            }.onDelete { offsets in store.lists[name]?.remove(atOffsets: offsets) }
+             .onMove { offsets, target in store.lists[name]?.move(fromOffsets: offsets, toOffset: target) }
+        }.navigationTitle(name).toolbar { EditButton() }
+    }
+}
+
+private struct SongHit: Decodable, Identifiable {
+    let trackId: Int
+    let artistName: String
+    let trackName: String
+    let artworkUrl100: URL?
+    let trackViewUrl: URL?
+    var id: Int { trackId }
+}
+
+private struct MusicSearch: View {
+    struct Response: Decodable { let results: [SongHit] }
+    @State private var query = ""
+    @State private var results: [SongHit] = []
+    @State private var message = "Search for a song or artist to open it in a music service."
+    @State private var request = UUID()
+    private let services = [
+        ("YouTube Music", "https://music.youtube.com/search?q="),
+        ("TIDAL", "https://listen.tidal.com/search/"),
+        ("Qobuz", "https://play.qobuz.com/search/"),
+        ("Amazon Music", "https://music.amazon.com/search/"),
+        ("JioSaavn", "https://www.jiosaavn.com/search/"),
+        ("Spotify", "https://open.spotify.com/search/")
+    ]
+    var body: some View {
+        NavigationStack {
+            List {
+                if !message.isEmpty { Text(message).foregroundStyle(.secondary) }
+                ForEach(results) { hit in
+                    Menu {
+                        if let url = hit.trackViewUrl { Link("Open in Apple Music", destination: url) }
+                        ForEach(services.indices, id: \.self) { index in
+                            let provider = services[index]
+                            if let term = "\(hit.artistName) \(hit.trackName)".addingPercentEncoding(withAllowedCharacters: .alphanumerics),
+                               let url = URL(string: provider.1 + term) {
+                                Link("Search " + provider.0, destination: url)
+                            }
+                        }
+                    } label: {
+                        HStack {
+                            AsyncImage(url: hit.artworkUrl100) { image in image.resizable() } placeholder: { Color.gray.opacity(0.25) }
+                                .frame(width: 48, height: 48).clipShape(RoundedRectangle(cornerRadius: 6))
+                            VStack(alignment: .leading) {
+                                Text(hit.trackName).font(.headline).foregroundStyle(.primary)
+                                Text(hit.artistName).font(.caption).foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Image(systemName: "ellipsis")
+                        }
+                    }.buttonStyle(.plain)
+                }
+            }
+            .navigationTitle("Search")
+            .searchable(text: $query, prompt: "Songs and artists")
+            .onSubmit(of: .search) { request = UUID() }
+            .onChange(of: query) { value in if value.isEmpty { request = UUID() } }
+            .task(id: request) {
+                let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
+                results = []
+                guard !term.isEmpty else { message = "Find songs and open them in a music service."; return }
+                message = "Searching…"
+                do {
+                    let response: Response = try await Catalog.fetch("https://itunes.apple.com/search",
+                        parameters: ["term": term, "entity": "song", "limit": "40", "country": Locale.current.region?.identifier ?? "US"])
+                    try Task.checkCancellation()
+                    results = response.results
+                    message = results.isEmpty ? "No songs found." : "Choose a song to open a service"
+                } catch { if !Task.isCancelled { message = error.localizedDescription } }
+            }
         }
     }
 }
