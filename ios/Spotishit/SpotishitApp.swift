@@ -825,6 +825,14 @@ private struct SongHit: Decodable, Identifiable {
     let artworkUrl100: URL?
     let trackViewUrl: URL?
     var id: Int { trackId }
+
+    init(_ match: MatchResult) {
+        trackId = Int(match.trackId) ?? 0
+        artistName = match.artist
+        trackName = match.title
+        artworkUrl100 = match.artworkUrl.flatMap(URL.init(string:))
+        trackViewUrl = nil
+    }
 }
 
 private struct MusicSearch: View {
@@ -863,10 +871,14 @@ private struct MusicSearch: View {
                 guard !term.isEmpty else { message = "Search Apple Music for a song or artist."; return }
                 message = "Searching…"
                 do {
-                    let response: Response = try await Catalog.fetch("https://itunes.apple.com/search",
-                        parameters: ["term": term, "entity": "song", "limit": "40", "country": Locale.current.region?.identifier ?? "US"])
+                    let provider = MusicKitProvider()
+                    guard await provider.authorize() else {
+                        message = "Allow Apple Music access in Settings."
+                        return
+                    }
+                    let matches = try await provider.search(query: term, limit: 25)
                     try Task.checkCancellation()
-                    results = response.results
+                    results = matches.compactMap { Int($0.trackId) == nil ? nil : SongHit($0) }
                     message = results.isEmpty ? "No songs found." : "Tap to play · Apple Music subscription required"
                 } catch { if !Task.isCancelled { message = error.localizedDescription } }
             }
