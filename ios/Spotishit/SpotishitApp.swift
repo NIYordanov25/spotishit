@@ -216,6 +216,7 @@ struct MainView: View {
     private var filtered: [Track] { store.tracks.filter { query.isEmpty || "\($0.title) \($0.artist)".localizedCaseInsensitiveContains(query) } }
     var body: some View {
         TabView {
+            ServerLibrary(store: store).tabItem { Label("Server", systemImage: "externaldrive.connected.to.line.below") }
             RadioView(store: store).tabItem { Label("Radio", systemImage: "radio") }
             NavigationStack {
                 List {
@@ -427,6 +428,177 @@ struct LyricsView: View {
                     if !Task.isCancelled { content = error.localizedDescription }
                 }
             }
+        }
+    }
+}
+private final class DAVListing: NSObject, XMLParserDelegate {
+    private var href = ""
+    private var reading = false
+    private var directory = false
+    private var entries: [(String, Bool)] = []
+
+    func parse(_ data: Data, at base: URL) throws -> [URL] {
+        let parser = XMLParser(data: data)
+        parser.shouldProcessNamespaces = true
+        parser.delegate = self
+        guard parser.parse() else { throw URLError(.cannotParseResponse) }
+        var seen = Set<URL>()
+        return entries.compactMap { path, folder -> URL? in
+            guard let url = URL(string: path, relativeTo: base)?.absoluteURL.standardized,
+                  url.scheme == "https", url.host == base.host, url.port == base.port,
+                  url.user == nil, url.password == nil,
+                  url.path != base.path, url.deletingLastPathComponent().path == base.path,
+                  seen.insert(url).inserted else { return nil }
+            if folder { return url.hasDirectoryPath ? url : url.appendingPathComponent("", isDirectory: true) }
+            guard ["mp3","m4a","aac","wav","aiff","caf","alac","flac"].contains(url.pathExtension.lowercased()) else { return nil }
+            return url
+        }.sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
+    }
+
+    func parser(_ parser: XMLParser, didStartElement elementName: String, namespaceURI: String?,
+                qualifiedName qName: String?, attributes attributeDict: [String: String] = [:]) {
+        switch elementName {
+        case "response": href = ""; directory = false
+        case "href": reading = true
+        case "collection": directory = true
+        default: break
+        }
+    }
+
+    func parser(_ parser: XMLParser, foundCharacters string: String) {
+        if reading { href += string }
+    }
+
+    func parser(_ parser: XMLParser, didEndElement elementName: String, namespaceURI: String?, qualifiedName qName: String?) {
+        if elementName == "href" { reading = false }
+        if elementName == "response" { entries.append((href.trimmingCharacters(in: .whitespacesAndNewlines), directory)) }
+    }
+}
+
+private final class ServerSession: NSObject, URLSessionTaskDelegate {
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+        completionHandler(nil)
+    }
+}
+
+private struct ServerLibrary: View {
+    @ObservedObject var store: PlayerStore
+    @State private var address = ""
+    @State private var username = ""
+    @State private var password = ""
+    @State private var folders: [URL] = []
+    @State private var entries: [URL] = []
+    @State private var search = ""
+    @State private var busy = false
+    @State private var message = ""
+
+    var body: some View {
+        NavigationStack {
+            List {
+                if folders.isEmpty {
+                    Section("Home Server · WebDAV") {
+                        TextField("https://server.example/Music/", text: $address)
+                            .keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()
+                        TextField("Username (optional)", text: $username).textInputAutocapitalization(.never).autocorrectionDisabled()
+                        SecureField("Server password", text: $password)
+                        Button("Connect") {
+                            guard let url = URL(string: address.trimmingCharacters(in: .whitespacesAndNewlines)),
+                                  url.scheme == "https", url.host != nil, url.user == nil, url.password == nil,
+                                  url.query == nil, url.fragment == nil else {
+                                message = "Enter an HTTPS folder URL without embedded credentials."
+                                return
+                            }
+                            browse([url.hasDirectoryPath ? url : url.appendingPathComponent("", isDirectory: true)])
+                        }
+                    }
+                } else {
+                    Button("Disconnect") {
+                        folders = []
+                        entries = []
+                        password = ""
+                        message = ""
+                        search = ""
+                    }
+                    if folders.count > 1 { Button("Parent folder") { browse(Array(folders.dropLast())) } }
+                    TextField("Filter this folder", text: $search)
+                    Section("Tap a file to save and play offline") {
+                        ForEach(entries.filter { search.isEmpty || $0.lastPathComponent.localizedCaseInsensitiveContains(search) }, id: \.self) { url in
+                            Button {
+                                if url.hasDirectoryPath { browse(folders + [url]) }
+                                else { download(url) }
+                            } label: {
+                                Label(url.lastPathComponent, systemImage: url.hasDirectoryPath ? "folder" : "arrow.down.circle")
+                            }
+                        }
+                    }
+                }
+            }
+            .disabled(busy)
+            .navigationTitle(folders.last?.lastPathComponent ?? "Server")
+            .safeAreaInset(edge: .top) {
+                if busy { ProgressView() }
+                if !message.isEmpty { Text(message).font(.footnote).padding() }
+            }
+        }
+    }
+
+    private func request(_ url: URL) -> URLRequest {
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 45)
+        if !username.isEmpty {
+            let encoded = Data("\(username):\(password)".utf8).base64EncodedString()
+            request.setValue("Basic " + encoded, forHTTPHeaderField: "Authorization")
+        }
+        return request
+    }
+
+    private func browse(_ path: [URL]) {
+        guard let url = path.last else { return }
+        busy = true
+        message = ""
+        Task { @MainActor in
+            defer { busy = false }
+            do {
+                var listing = request(url)
+                listing.httpMethod = "PROPFIND"
+                listing.setValue("1", forHTTPHeaderField: "Depth")
+                listing.setValue("application/xml", forHTTPHeaderField: "Content-Type")
+                listing.httpBody = Data("<propfind xmlns=\"DAV:\"><prop><resourcetype/></prop></propfind>".utf8)
+                let (data, response) = try await URLSession.shared.data(for: listing, delegate: ServerSession())
+                guard let http = response as? HTTPURLResponse, http.statusCode == 207 else {
+                    message = "WebDAV listing failed (HTTP \((response as? HTTPURLResponse)?.statusCode ?? 0)). Check the folder URL and login."
+                    return
+                }
+                entries = try DAVListing().parse(data, at: url)
+                folders = path
+                search = ""
+                if entries.isEmpty { message = "No supported audio or folders found." }
+            } catch { message = error.localizedDescription }
+        }
+    }
+
+    private func download(_ url: URL) {
+        busy = true
+        message = ""
+        Task { @MainActor in
+            defer { busy = false }
+            do {
+                let (temp, response) = try await URLSession.shared.download(for: request(url), delegate: ServerSession())
+                defer { try? FileManager.default.removeItem(at: temp) }
+                guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw URLError(.badServerResponse) }
+                let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                defer { try? FileManager.default.removeItem(at: folder) }
+                let file = folder.appendingPathComponent(url.lastPathComponent)
+                try FileManager.default.moveItem(at: temp, to: file)
+                guard try await AVURLAsset(url: file).load(.isPlayable) else { throw URLError(.cannotDecodeContentData) }
+                let count = store.tracks.count
+                await store.importFiles([file])
+                if store.tracks.count > count, let track = store.tracks.last {
+                    store.play(track.id, in: [track])
+                    message = "Saved to Library"
+                }
+            } catch { message = error.localizedDescription }
         }
     }
 }
