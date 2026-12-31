@@ -21,3 +21,5 @@ jobs:
           name: Spotishit-unsigned-ipa
           path: ios/build/Spotishit-unsigned.ipa
           if-no-files-found: error
+      - name: Keep Mac available for remote desktop
+        run: sleep 300
